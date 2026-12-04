@@ -44,7 +44,7 @@ def gh(*args: str) -> str:
 def last_error(workflow: str) -> str:
     """そのワークフローの最新の実行で、更新の段が出したエラー行（continue-on-error なので run 自体は成功扱い）。"""
     try:
-        run = json.loads(gh("run", "list", "--workflow", workflow, "--limit", "1", "--json", "databaseId,createdAt,url"))[0]
+        run = json.loads(gh("run", "list", "--workflow", workflow, "--status", "completed", "--limit", "1", "--json", "databaseId,createdAt,url"))[0]
         log = gh("run", "view", str(run["databaseId"]), "--log")
     except Exception as e:
         return f"(ログを読めない: {e})"
