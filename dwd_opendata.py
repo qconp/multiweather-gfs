@@ -10,7 +10,7 @@ Why (2026-12-05): DWD が 2026-12-04 ごろ旧パス（/weather/nwp/icon{,-eu,-d
     regular-lat-lon 版は配られていない。セル中心は同じ回の CLAT/CLON（PT000H00M）。
   - ICON-D2 の TOT_PREC は 15 分ごとに別ファイル（PT005H00M は +5:00 ちょうど）。
 """
-import http.client
+from http.client import IncompleteRead
 import urllib.error
 import urllib.request
 import time
@@ -42,7 +42,7 @@ def http(u: str, method: str = "GET", tries: int = 4) -> bytes:
             if e.code < 500:
                 raise
             err = e
-        except (urllib.error.URLError, http.client.IncompleteRead, TimeoutError, ConnectionError) as e:
+        except (urllib.error.URLError, IncompleteRead, TimeoutError, ConnectionError) as e:
             err = e
         time.sleep(3 * 2 ** attempt)
     raise err
