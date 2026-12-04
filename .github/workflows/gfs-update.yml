@@ -26,4 +26,6 @@ jobs:
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        # 失敗してもメールは出さない。止まったら freshness-check が issue 1 件で知らせる（2026-12-05）
+        continue-on-error: true
         run: python gfs_update.py
