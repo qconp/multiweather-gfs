@@ -12,16 +12,18 @@ any purpose; the model name "ICON" may be used; attribution is emitted by the Wo
 (fetchIcon / fetchIconD2), never by this script or the app. The names "DWD" /
 "Deutscher Wetterdienst" never go into the app name or subtitle.
 
-ICON-EU  https://opendata.dwd.de/weather/nwp/icon-eu/grib/{HH}/{param}/
-         icon-eu_europe_regular-lat-lon_single-level_{YYYYMMDDHH}_{step:03d}_{PARAM}.grib2.bz2
-         regular lat-lon 0.0625 deg, lat 29.5..70.5 (657 rows), lon -23.5..62.5 (1377 cols).
+★ 2026-12-05 DWD が旧パス（/weather/nwp/icon-eu|icon-d2/grib/…regular-lat-lon….grib2.bz2）を廃止し、
+  新しい置き場所 /weather/nwp/v1/m/{model}/p/{PARAM}/r/{run}/s/PT{hhh}H00M.grib2 では ICON 本来の三角格子
+  しか配らなくなった（dwd_opendata.py）。出力の格子（下の regular lat-lon・Worker が読む並び）は変えず、
+  各格子点に最寄りのセルの値をそのまま入れる（補間しない・icon_global_update.py と同じ考え方）。
+  セルから max_km より遠い点はモデルの外として欠損にする。
+
+ICON-EU  出力格子 regular lat-lon 0.0625 deg, lat 29.5..70.5 (657 rows), lon -23.5..62.5 (1377 cols).
          Main cycles 00/06/12/18Z: hourly to +78h, then 3-hourly to +120h (93 steps).
          The 03/09/15/21Z cycles only reach +30h and are skipped.
          ★ 2026-10-30 オーナー承認: 間引き（0.125°）をやめて原解像度 0.0625°（約 7 km）で配る。
            容量は陸と沿岸 50 km だけを書く（sparse.py）ことで抑える。
-ICON-D2  https://opendata.dwd.de/weather/nwp/icon-d2/grib/{HH}/{param}/
-         icon-d2_germany_regular-lat-lon_single-level_{YYYYMMDDHH}_{step:03d}_2d_{param}.grib2.bz2
-         regular lat-lon 0.02 deg（約 2.2 km）, lat 43.18..58.08 (746), lon -3.94..20.34 (1215).
+ICON-D2  出力格子 regular lat-lon 0.02 deg（約 2.2 km）, lat 43.18..58.08 (746), lon -3.94..20.34 (1215).
          The lat-lon product is the model's rotated domain written into a bounding box: the
          corners are missing values. We keep only the inner rectangle D2_CROP (all valid, with
          ≥ ~40 km margin to the lateral boundary) so the Worker can decide "inside or not" with
@@ -32,22 +34,18 @@ coast mask, so the Worker reads one cell with a byte-range request after a 4-byt
 (sparseSlot). The regional grid carries lat0/lon0 in the meta so the Worker refuses points
 outside it instead of clamping (packedGridIndex).
 """
-import bz2
 import json
 import os
 import sys
-import urllib.error
-import urllib.request
-import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 import numpy as np
 
+import dwd_opendata as dwd  # DWD open data の新しい置き場所（2026-12-05）
 import sparse  # 陸と沿岸 50 km だけを書く（R2 容量対策）
 import xarray as xr
 
-UA = {"User-Agent": "multi-weather/1.0 (+https://qconp.com)"}
 BUCKET = os.environ.get("R2_BUCKET", "multiweather-gfs")  # shares the bucket
 
 # ★ wx = DWD 自身が配る天気コード WW（"Numeric instant weather interpretation (WMO)"・瞬時値）。
@@ -58,8 +56,7 @@ VARS = ["temp", "wind", "windDir", "precip", "cloud", "wx", "gust"]
 MODELS = {
     "eu": {
         "name": "ICON-EU", "key": "icon",
-        "base": "https://opendata.dwd.de/weather/nwp/icon-eu/grib",
-        "file": "icon-eu_europe_regular-lat-lon_single-level_{date}{hh}_{step:03d}_{param}.grib2.bz2",
+        "dwd": "icon-eu", "max_km": 8.0,   # セル間隔 約 6.5 km
         "params": {"2t": "T_2M", "10u": "U_10M", "10v": "V_10M", "tp": "TOT_PREC", "tcc": "CLCT"},
         "optional": {"wx": "WW", "gust": "VMAX_10M"},
         "upper": True,
@@ -72,10 +69,9 @@ MODELS = {
     },
     "d2": {
         "name": "ICON-D2", "key": "icond2",
-        "base": "https://opendata.dwd.de/weather/nwp/icon-d2/grib",
-        "file": "icon-d2_germany_regular-lat-lon_single-level_{date}{hh}_{step:03d}_2d_{param}.grib2.bz2",
-        "params": {"2t": "t_2m", "10u": "u_10m", "10v": "v_10m", "tp": "tot_prec", "tcc": "clct"},
-        "optional": {"wx": "ww", "gust": "vmax_10m"},
+        "dwd": "icon-d2", "max_km": 3.0,   # セル間隔 約 2.1 km
+        "params": {"2t": "T_2M", "10u": "U_10M", "10v": "V_10M", "tp": "TOT_PREC", "tcc": "CLCT"},
+        "optional": {"wx": "WW", "gust": "VMAX_10M"},
         "upper": False,
         "res": 0.02, "src_nlat": 746, "src_nlon": 1215,
         "src_lat0": 58.08, "src_lat1": 43.18, "src_lon0": -3.94, "src_lon1": 20.34,
@@ -89,25 +85,10 @@ MODELS = {
 
 
 def file_url(m: dict, date: str, hh: str, step: int, param: str) -> str:
-    folder = param.lower()
-    return f"{m['base']}/{hh}/{folder}/" + m["file"].format(date=date, hh=hh, step=step, param=param)
+    return dwd.url(m["dwd"], param, date, hh, step)
 
 
-def http(url: str, method: str = "GET") -> bytes:
-    err = None
-    for attempt in range(4):
-        req = urllib.request.Request(url, headers=dict(UA), method=method)
-        try:
-            with urllib.request.urlopen(req, timeout=180) as r:
-                return r.read()
-        except urllib.error.HTTPError as e:
-            if e.code < 500:
-                raise
-            err = e
-        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
-            err = e
-        time.sleep(3 * 2 ** attempt)
-    raise err
+http = dwd.http
 
 
 def find_cycle(m: dict) -> tuple[str, str] | None:
@@ -139,47 +120,51 @@ def grid(m: dict):
     return n, w, iy1 - iy0 + 1, ix1 - ix0 + 1, iy0, ix0
 
 
-def read_grib(m: dict, path: str, step: int) -> np.ndarray:
-    ds = xr.open_dataset(path, engine="cfgrib", backend_kwargs={"indexpath": ""})
-    name = list(ds.data_vars)[0]
-    da = ds[name]
-    # ★ ICON-D2 の tot_prec は 1 ファイルに 15 分ごとの 4 本（例: 005 = +5:00, 5:15, 5:30, 5:45）。
-    #   正時（+step h ちょうど）の 1 本を選ぶ。先頭を盲目的に取らない。
-    if "step" in da.dims:
-        hrs = np.asarray(ds["step"].values).astype("timedelta64[m]").astype(np.int64)
-        hit = np.where(hrs == step * 60)[0]
-        if not len(hit):
-            raise RuntimeError(f"{path}: no message at +{step}h (steps {hrs.tolist()} min)")
-        da = da.isel(step=int(hit[0]))
-    arr = np.asarray(da.values, dtype=np.float32)
-    lats = np.asarray(ds["latitude"].values, dtype=np.float64)
-    lons = np.asarray(ds["longitude"].values, dtype=np.float64)
-    ds.close()
-    if arr.shape != (m["src_nlat"], m["src_nlon"]):
-        raise RuntimeError(f"{path}: unexpected grid {arr.shape}")
-    # Worker indexes iy=round((lat0-lat)/res) from the NORTH edge, ix from the WEST edge.
-    # Normalise orientation instead of trusting the file (ecmwf_update.py learnt this).
-    if lats[0] < lats[-1]:
-        arr = arr[::-1, :]
-        lats = lats[::-1]
-    if abs(lats[0] - m["src_lat0"]) > 1e-3 or abs(lats[-1] - m["src_lat1"]) > 1e-3:
-        raise RuntimeError(f"{path}: latitude runs {lats[0]}..{lats[-1]}")
-    lons = np.where(lons > 180, lons - 360, lons)
-    if abs(lons[0] - m["src_lon0"]) > 1e-3 or abs(lons[-1] - m["src_lon1"]) > 1e-3:
-        raise RuntimeError(f"{path}: longitude runs {lons[0]}..{lons[-1]}")
-    _, _, nlat, nlon, iy0, ix0 = grid(m)
-    return arr[iy0:iy0 + nlat, ix0:ix0 + nlon]
+def target_cells(m: dict, date: str, hh: str, work: str) -> np.ndarray:
+    """出力格子（crop 後・北から南・西から東）の各点 → 最寄りのセル番号（モデルの外は -1）。"""
+    ll = {p: read_values(m, f"{work}/c_{m['key']}_{p}.grib2", http(dwd.url(m["dwd"], p, date, hh, 0)), 0) for p in ("CLAT", "CLON")}
+    lat0, lon0, nlat, nlon, _, _ = grid(m)
+    la = lat0 - np.arange(nlat) * m["res"]
+    lo = lon0 + np.arange(nlon) * m["res"]
+    LA, LO = np.meshgrid(la, lo, indexing="ij")
+    cells = dwd.nearest_cells(ll["CLAT"], ll["CLON"], LA, LO, m["max_km"])
+    # 自己点検: 出力格子の内側の矩形（D2 は crop・EU は旧格子）がモデルの外に大きくはみ出していないこと。
+    out = float((cells < 0).mean())
+    print(f"{m['name']}: {ll['CLAT'].size} cells, target {nlat}x{nlon}, outside model {out*100:.1f}%")
+    if m["crop"] and out > 0:
+        raise RuntimeError(f"{m['name']}: {out*100:.2f}% of the crop rectangle lies outside the model domain")
+    return cells
 
 
-def fetch_field(m: dict, work: str, date: str, hh: str, step: int, param: str) -> np.ndarray:
-    raw = bz2.decompress(http(file_url(m, date, hh, step, param)))
-    path = f"{work}/i_{m['key']}_{step:03d}_{param}.grib2"
+def read_values(m: dict, path: str, raw: bytes, step: int) -> np.ndarray:
+    """1 ファイル → セルの値（1 次元）。"""
     with open(path, "wb") as f:
         f.write(raw)
     try:
-        return read_grib(m, path, step)
+        ds = xr.open_dataset(path, engine="cfgrib", backend_kwargs={"indexpath": ""})
+        name = list(ds.data_vars)[0]
+        da = ds[name]
+        # 1 ファイルに複数時刻があれば（旧 ICON-D2 の tot_prec は 15 分ごと 4 本）正時の 1 本を選ぶ。
+        if "step" in da.dims:
+            hrs = np.asarray(ds["step"].values).astype("timedelta64[m]").astype(np.int64)
+            hit = np.where(hrs == step * 60)[0]
+            if not len(hit):
+                raise RuntimeError(f"{path}: no message at +{step}h (steps {hrs.tolist()} min)")
+            da = da.isel(step=int(hit[0]))
+        arr = np.asarray(da.values, dtype=np.float32)
+        ds.close()
     finally:
         os.unlink(path)
+    if arr.ndim != 1:
+        raise RuntimeError(f"{path}: expected the native ICON grid (1-D cells), got {arr.shape}")
+    return arr
+
+
+def fetch_field(m: dict, work: str, date: str, hh: str, step: int, param: str, cells: np.ndarray) -> np.ndarray:
+    vals = read_values(m, f"{work}/i_{m['key']}_{step:03d}_{param}.grib2", http(file_url(m, date, hh, step, param)), step)
+    out = vals[np.where(cells < 0, 0, cells)]
+    out[cells < 0] = np.nan
+    return out
 
 
 def main() -> int:
@@ -207,6 +192,8 @@ def main() -> int:
     RES = m["res"]
     print(f"{m['name']} cycle: {date} {hh}Z, {len(STEPS)} steps, grid {NLAT}x{NLON} @ {RES} deg")
 
+    cells = target_cells(m, date, hh, work)
+
     H, V = len(STEPS), len(VARS)
     shape = (H, NLAT, NLON)
     temp = np.full(shape, np.nan, np.float32)
@@ -220,7 +207,7 @@ def main() -> int:
     def one(i_step):
         i, step = i_step
         try:
-            d = {k: fetch_field(m, work, date, hh, step, p) for k, p in m["params"].items()}
+            d = {k: fetch_field(m, work, date, hh, step, p, cells) for k, p in m["params"].items()}
         except Exception as e:
             print(f"warn step {step}: {e}", file=sys.stderr)
             return
@@ -235,7 +222,7 @@ def main() -> int:
             if step == 0 and k == "gust":
                 continue  # 初期時刻の最大瞬間風速は区間が無く意味を持たない
             try:
-                arr[i] = fetch_field(m, work, date, hh, step, m["optional"][k])
+                arr[i] = fetch_field(m, work, date, hh, step, m["optional"][k], cells)
             except Exception as e:
                 print(f"note step {step} {k}: {e}", file=sys.stderr)
 

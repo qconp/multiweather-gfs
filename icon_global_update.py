@@ -6,8 +6,8 @@ AIFS → ICON 全球 → GDPS の 2 本目）。データは CC BY 4.0（DWD の
 10_Planning/ops_dwd_trademark_APP278269-B.md §4.5: "freely available for any purpose"・ICON の
 名称可・DWD はアプリ名/サブタイトルに入れない）。出典は Worker が配る。
 
-Source: https://opendata.dwd.de/weather/nwp/icon/grib/{HH}/{param}/
-        icon_global_icosahedral_single-level_{YYYYMMDDHH}_{step:03d}_{PARAM}.grib2.bz2
+Source: https://opendata.dwd.de/weather/nwp/v1/m/icon/p/{PARAM}/r/{YYYY-MM-DDTHH:00}/s/PT{hhh}H00M.grib2
+        （★ 2026-12-05 DWD が旧パス /weather/nwp/icon/grib/…grib2.bz2 を廃止したので移行。圧縮なし。dwd_opendata.py）
 Grid:   正二十面体格子 R03B07（約 13 km）2,949,120 セル。緯度経度格子の版は配布されていない。
         セル中心は time-invariant の CLAT/CLON（度）。
 Steps:  00/06/12/18Z。+78h まで毎時・以降 3 時間刻み。ここでは IFS と同じ 3 時間刻み +120h
@@ -23,7 +23,6 @@ Steps:  00/06/12/18Z。+78h まで毎時・以降 3 時間刻み。ここでは 
   降水 64mm 付近で 0.03 と、Worker の 0.1 丸めより細かい。
 単位は GRIB の units を見て、想定外なら止める（AIFS で単位が IFS と違った教訓）。
 """
-import bz2
 import json
 import os
 import sys
@@ -33,10 +32,10 @@ from datetime import datetime, timedelta, timezone
 
 import numpy as np
 
+import dwd_opendata as dwd  # DWD open data の新しい置き場所（2026-12-05）
 import sparse  # 陸と沿岸 50 km のセルだけを書く（R2 容量対策 2026-09-30）
 import xarray as xr
 
-BASE = "https://opendata.dwd.de/weather/nwp/icon/grib"
 NCELL = 2949120
 STEPS = list(range(0, 121, 3))[: int(os.environ.get("STEPS_LIMIT", "999"))]  # 41 steps
 VARS = ["temp", "wind", "windDir", "precip", "cloud", "wx"]
@@ -53,13 +52,12 @@ UA = {"User-Agent": "multi-weather/1.0 (+https://qconp.com)"}
 
 
 def file_url(date: str, hh: str, step: int, param: str) -> str:
-    return (f"{BASE}/{hh}/{param.lower()}/icon_global_icosahedral_single-level_"
-            f"{date}{hh}_{step:03d}_{param}.grib2.bz2")
+    return dwd.url("icon", param, date, hh, step)
 
 
 def const_url(date: str, hh: str, param: str) -> str:
-    return (f"{BASE}/{hh}/{param.lower()}/icon_global_icosahedral_time-invariant_"
-            f"{date}{hh}_{param}.grib2.bz2")
+    # セル中心（CLAT/CLON）は各回の PT000H00M に入っている
+    return dwd.url("icon", param, date, hh, 0)
 
 
 def http(url: str, method: str = "GET") -> bytes:
@@ -95,10 +93,10 @@ def find_cycle() -> tuple[str, str] | None:
     return None
 
 
-def read_grib(raw_bz2: bytes, tag: str, param: str) -> np.ndarray:
+def read_grib(raw: bytes, tag: str, param: str) -> np.ndarray:
     path = f"{OUT}/ig_{tag}_{param}.grib2"
     with open(path, "wb") as f:
-        f.write(bz2.decompress(raw_bz2))
+        f.write(raw)
     ds = xr.open_dataset(path, engine="cfgrib", backend_kwargs={"indexpath": ""})
     name = list(ds.data_vars)[0]
     v = ds[name]
