@@ -5,6 +5,11 @@ on:
   schedule:
     - cron: "45 */3 * * *"
   workflow_dispatch:
+    inputs:
+      force_stale:
+        description: "試験用: 止まっている扱いにするモデル名（例 ICON-D2）"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -26,4 +31,5 @@ jobs:
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           GH_TOKEN: ${{ github.token }}
+          FORCE_STALE: ${{ inputs.force_stale }}
         run: python freshness_check.py

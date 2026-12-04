@@ -63,6 +63,8 @@ def main() -> int:
         region_name="auto",
     )
     now = datetime.now(timezone.utc)
+    # 試験用: 手動実行で FORCE_STALE=ICON-D2 のように渡すと、そのモデルを止まっている扱いにする（2026-12-05）
+    force = {x.strip() for x in os.environ.get("FORCE_STALE", "").split(",") if x.strip()}
     stale, rows = [], []
     for meta, name, wf, warn_h, drop_h in MODELS:
         try:
@@ -72,6 +74,8 @@ def main() -> int:
         except Exception as e:
             age, cyc = float("inf"), None
             print(f"{name}: meta を読めない ({e})")
+        if name in force:
+            age = max(age, warn_h + 0.5)
         state = "OK" if age <= warn_h else ("アプリから消えている" if age > drop_h else "更新が止まっている")
         rows.append(f"| {name} | {cyc:%Y-%m-%d %HZ} | {age:.0f} h | {warn_h} h / {drop_h} h | {state} |" if cyc
                     else f"| {name} | 読めない | - | {warn_h} h / {drop_h} h | {state} |")
